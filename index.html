@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#111110">
+<meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="dark">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Sanctuary">
@@ -344,13 +345,22 @@
     <h2 id="settings-title">Settings</h2>
     <button class="icon-button" type="button" id="settings-close" aria-label="Close settings" data-icon="close" autofocus></button>
   </div>
-  <form class="settings-group" id="key-form">
-    <label for="api-key">OpenRouter API Key</label>
-    <input class="text-input" type="password" id="api-key" maxlength="512" autocomplete="off" spellcheck="false" aria-describedby="key-help key-privacy">
-    <p class="help" id="key-help">Optional. Uses :free models only. Works offline without a key.</p>
-    <p class="help" id="key-privacy">With a key, Clear My Head sends your dump to OpenRouter.</p>
-    <button class="primary" type="submit">Save Key</button>
-  </form>
+  <section class="settings-group" aria-labelledby="connect-title">
+    <h3 id="connect-title">OpenRouter</h3>
+    <p class="help" id="connection-status"></p>
+    <button class="primary" type="button" id="connect-router">Connect OpenRouter</button>
+    <p class="help">Authorize this browser to use free models for Clear My Head. Your other entries stay on this device.</p>
+  </section>
+  <details class="settings-group" id="manual-key">
+    <summary>Manage API key manually</summary>
+    <form id="key-form">
+      <label for="api-key">OpenRouter API Key</label>
+      <input class="text-input" type="password" id="api-key" maxlength="512" autocomplete="off" spellcheck="false" aria-describedby="key-help key-privacy">
+      <p class="help" id="key-help">Optional. Uses :free models only. Works offline without a key.</p>
+      <p class="help" id="key-privacy">With a key, Clear My Head sends your dump to OpenRouter.</p>
+      <button class="primary" type="submit">Save Key</button>
+    </form>
+  </details>
   <div class="settings-group">
     <h3>Your data</h3>
     <p class="help">Stored in this browser. Backups let you move your data between devices. They exclude your API key.</p>
@@ -394,6 +404,8 @@
   ];
   const storageKey = "sanctuary.v1";
   const apiKey = "sanctuary.openrouter-key";
+  const pendingAuth = "sanctuary.openrouter-pkce";
+  let keyRevision = 0;
   const dateShort = new Intl.DateTimeFormat("en-US", {weekday: "long", month: "short", day: "numeric"});
   const dateLong = new Intl.DateTimeFormat("en-US", {weekday: "long", month: "long", day: "numeric", year: "numeric"});
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -491,6 +503,94 @@
   function savedKey() {
     try { return localStorage.getItem(apiKey) || ""; }
     catch { return ""; }
+  }
+
+  function showConnection() {
+    $("connection-status").textContent = savedKey() ? "A key is saved in this browser." : "This browser is using offline triage.";
+  }
+
+  function openSettings() {
+    $("api-key").value = savedKey();
+    $("settings-message").textContent = "";
+    showConnection();
+    if (!$("settings").open) $("settings").showModal();
+  }
+
+  async function connectRouter() {
+    if (!["https:", "http:"].includes(location.protocol) || !window.isSecureContext || !crypto.subtle) {
+      speak("Open the live Sanctuary site to connect with OpenRouter.");
+      return;
+    }
+    const control = $("connect-router");
+    control.disabled = true;
+    try {
+      const verifier = newId() + newId();
+      const nonce = newId();
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+      const challenge = btoa(String.fromCharCode(...new Uint8Array(digest))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+      const callback = new URL(location.pathname, location.origin);
+      callback.searchParams.set("sanctuary_connect", nonce);
+      const url = new URL("https://openrouter.ai/auth");
+      url.search = new URLSearchParams({
+        callback_url: callback.href, code_challenge: challenge, code_challenge_method: "S256",
+        state: nonce, key_label: "Sanctuary"
+      });
+      sessionStorage.setItem(pendingAuth, JSON.stringify({verifier, nonce, started: Date.now()}));
+      location.assign(url.href);
+    } catch {
+      control.disabled = false;
+      speak("OpenRouter sign-in needs browser storage. Allow it and try again.");
+    }
+  }
+
+  async function finishRouterConnection() {
+    const url = new URL(location.href);
+    const params = url.searchParams;
+    if (!params.has("sanctuary_connect") && !params.has("code") && !params.has("error")) return;
+    const nonce = params.get("sanctuary_connect") || params.get("state");
+    const returnedState = params.get("state");
+    const code = params.get("code");
+    const denied = params.has("error");
+    for (const field of ["sanctuary_connect", "code", "state", "error", "error_description", "error_uri"]) params.delete(field);
+    history.replaceState(history.state, "", url.href);
+    openSettings();
+    let request;
+    try { request = JSON.parse(sessionStorage.getItem(pendingAuth)); } catch { /* Storage may be unavailable. */ }
+    if (!request || !nonce || request.nonce !== nonce || (returnedState !== null && returnedState !== nonce)
+        || !/^[0-9a-f]{64}$/.test(request.verifier) || !Number.isFinite(request.started)
+        || Date.now() - request.started > 30 * 60_000 || Date.now() < request.started) {
+      speak("This sign-in could not be verified. Choose Connect OpenRouter to start again.");
+      return;
+    }
+    const control = $("connect-router");
+    const revision = keyRevision;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20_000);
+    try {
+      sessionStorage.removeItem(pendingAuth);
+      if (denied || !code) { speak("Connection canceled. You can connect whenever you like."); return; }
+      control.disabled = true;
+      speak("Connecting to OpenRouter…");
+      const response = await fetch("https://openrouter.ai/api/v1/auth/keys", {
+        method: "POST", headers: {"Content-Type": "application/json"}, credentials: "omit",
+        redirect: "error", cache: "no-store", signal: controller.signal,
+        body: JSON.stringify({code, code_verifier: request.verifier, code_challenge_method: "S256"})
+      });
+      if (!response.ok) throw new Error();
+      const {key} = await response.json();
+      if (typeof key !== "string" || !/^sk-or-v1-[0-9a-f]{64}$/.test(key)) throw new Error();
+      if (revision !== keyRevision) return;
+      try { localStorage.setItem(apiKey, key); }
+      catch { speak("Your browser could not save the connection. Allow site storage and reconnect."); return; }
+      $("api-key").value = key;
+      showConnection();
+      speak("OpenRouter connected. Clear My Head is ready.");
+    } catch {
+      if (revision === keyRevision) speak("Connection did not finish. Choose Connect OpenRouter to try again.");
+    } finally {
+      clearTimeout(timeout);
+      control.disabled = false;
+    }
   }
 
   function icon(name) {
@@ -1087,6 +1187,8 @@
     restoreView();
     try {
       localStorage.removeItem(apiKey);
+      keyRevision++;
+      showConnection();
       $("api-key").value = "";
       speak("Sanctuary has been reset.");
     } catch {
@@ -1106,11 +1208,9 @@
     cancelTriage();
     startFocus(offlineTriage($("dump").value.trim()));
   });
-  $("settings-open").addEventListener("click", () => {
-    $("api-key").value = savedKey();
-    $("settings-message").textContent = "";
-    $("settings").showModal();
-  });
+  $("settings-open").addEventListener("click", openSettings);
+  $("connect-router").addEventListener("click", connectRouter);
+  addEventListener("pageshow", event => { if (event.persisted) $("connect-router").disabled = false; });
   $("settings-close").addEventListener("click", () => $("settings").close());
   $("settings").addEventListener("click", event => {
     if (event.target === $("settings") && event.clientX < $("settings").getBoundingClientRect().left) $("settings").close();
@@ -1121,6 +1221,8 @@
       const value = $("api-key").value.trim();
       if (value) localStorage.setItem(apiKey, value);
       else localStorage.removeItem(apiKey);
+      keyRevision++;
+      showConnection();
       speak(value ? "Key saved on this device." : "Key removed. Unload will work locally.");
     } catch { speak("Your browser could not save the key."); }
   });
@@ -1135,7 +1237,7 @@
     const editing = target.matches("input, textarea, select") || target.isContentEditable;
     if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key === "Enter") {
       const activeForm = target.closest("form");
-      const fallback = modal ? $("key-form") : mode === "unwind" ? $("reflection-form") :
+      const fallback = modal ? document.querySelector("#manual-key[open] form") : mode === "unwind" ? $("reflection-form") :
         mode === "unload" && !$("unload-input").hidden ? $("dump-form") : null;
       const form = activeForm || fallback;
       if (form && !form.closest("[hidden]") && (form.id !== "dump-form" || !pending)) {
@@ -1163,6 +1265,7 @@
   });
   addEventListener("resize", growDump);
   addEventListener("storage", event => {
+    if (event.key === apiKey || event.key === null) { keyRevision++; showConnection(); }
     if (event.key !== storageKey && event.key !== null) return;
     const latest = readState();
     if (!storageOK) return;
@@ -1182,6 +1285,7 @@
     const existing = readState();
     if (!existing && storageOK) save(state);
   }
+  void finishRouterConnection();
 })();
 </script>
 </body>
