@@ -364,6 +364,36 @@
     border-color: var(--danger) !important;
   }
   .controls { margin-top: 26px; }
+  .unload-link {
+    min-height: 44px;
+    padding: 8px 2px;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-size: .875rem;
+    text-align: left;
+    text-decoration: underline;
+    text-underline-offset: 4px;
+  }
+  .unload-secondary { display: flex; flex-wrap: wrap; gap: 0 18px; margin-top: 12px; }
+  .held-list { margin-bottom: 18px; overflow-wrap: anywhere; }
+  .held-list .unload-link { display: block; }
+  .hold-cue { display: grid; gap: 8px; margin-top: 20px; color: var(--muted); }
+  .hold-cue textarea {
+    width: 100%;
+    min-height: 44px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    color: var(--text);
+    background: var(--card);
+    font-size: 1rem;
+    overflow-wrap: anywhere;
+  }
+  .focus .hold-actions .quiet:last-child { margin-left: 0; }
+  .original-note { margin-top: 4px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .original-note-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .original-note .actions { margin-top: 12px; }
 
   /* Focus & Decision Cards */
   .focus {
@@ -433,7 +463,7 @@
     color: var(--muted);
     font-size: .75rem;
     font-weight: 560;
-    min-height: 30px;
+    min-height: 44px;
   }
   .timer-chip svg { width: 13px; height: 13px; }
   .timer-chip.running {
@@ -807,6 +837,7 @@
     <p class="notice" id="storage-notice" role="alert" hidden></p>
     <section class="panel" id="unload" role="tabpanel" aria-labelledby="tab-unload">
       <div id="unload-input">
+        <div id="held-list" class="held-list" hidden></div>
         <div id="carryover-slot" hidden></div>
         <h1 id="dump-label">What's taking up space in your head?</h1>
         <form class="surface composer" id="dump-form">
@@ -817,8 +848,13 @@
             <span class="hint" id="shortcut-hint" aria-hidden="true"></span>
           </div>
         </form>
+        <button class="unload-link" type="button" id="break-open">Take a quiet break</button>
       </div>
       <div id="focus-view" hidden></div>
+      <article class="surface focus" id="quiet-break" hidden>
+        <h1 id="quiet-break-title">Put the phone down.</h1>
+        <div class="actions controls"><button class="primary" type="button" id="break-close">I’m back</button></div>
+      </article>
     </section>
     <section class="panel" id="decide" role="tabpanel" aria-labelledby="tab-decide" hidden>
       <h1 id="decide-title">Eliminate small decisions.</h1>
@@ -933,10 +969,15 @@
   let toastTimer;
   let toastUndoAction = null;
   let storageOK = true;
+  let storageReadable = true;
   let pendingBackupData = null;
+  let unsavedDump = null;
+  let unsavedCue = null;
+  let quietBreak = false;
 
   // Quiet focus timer state (ephemeral, never nags)
   const timerPresets = [25 * 60, 15 * 60, 10 * 60];
+  const cueLimit = 180;
   let focusTimer = {total: 0, remaining: 0, running: false, interval: 0, taskKey: ""};
 
   const fresh = () => ({
@@ -962,6 +1003,13 @@
   const validDay = value => text(value, 10) && /^\d{4}-\d\d-\d\d$/.test(value) && iso(value + "T12:00:00.000Z");
   const unique = values => new Set(values).size === values.length;
 
+  function validHold(hold, tasks) {
+    if (!object(hold) || !natural(hold.index) || hold.index !== tasks.findIndex(task => task.status === "open")) return false;
+    const timer = hold.timer;
+    return timer === null || (object(timer) && timerPresets.includes(timer.total) && natural(timer.remaining) &&
+      timer.remaining <= timer.total && typeof timer.running === "boolean" && (!timer.running || timer.remaining > 0));
+  }
+
   function validState(value) {
     if (!object(value) || value.version !== 1 || !object(value.options) || !object(value.last) || !object(value.drafts)) return false;
     if (!text(value.drafts.dump, 16000) || !validAnswers(value.drafts.reflection)) return false;
@@ -971,7 +1019,10 @@
     if (!Array.isArray(value.sessions) || !value.sessions.every(session =>
       object(session) && validId(session.id) && iso(session.created) && natural(session.parked) &&
       Array.isArray(session.tasks) && session.tasks.length <= 3 && session.tasks.every(task =>
-        object(task) && nonempty(task.title, 320) && ["open", "done", "skipped"].includes(task.status)))) return false;
+        object(task) && nonempty(task.title, 320) && ["open", "done", "skipped"].includes(task.status) &&
+        (task.cue === undefined || (text(task.cue, cueLimit) && !/[\r\n]/u.test(task.cue)))) &&
+      (session.originalNote === undefined || (text(session.originalNote, 16000) && session.originalNote.trim())) &&
+      (session.hold === undefined || validHold(session.hold, session.tasks)))) return false;
     const ids = value.sessions.map(session => session.id);
     if (!unique(ids) || !(value.active === null || ids.includes(value.active))) return false;
     if (!Array.isArray(value.entries) || !value.entries.every(entry => object(entry) && validId(entry.id) &&
@@ -1001,6 +1052,7 @@
   function readState() {
     try {
       const raw = localStorage.getItem(storageKey);
+      storageReadable = true;
       if (!raw) return null;
       const saved = JSON.parse(raw);
       if (validState(saved)) return normalizeState(saved);
@@ -1009,14 +1061,15 @@
       storageWarning("Browser storage is unavailable. Export a backup before closing Sanctuary.");
     }
     storageOK = false;
+    storageReadable = false;
     return null;
   }
 
   let state = readState() || fresh();
 
-  function save(next, replace = false) {
+  function save(next, replace = false, durable = false) {
     normalizeState(next);
-    if (!storageOK && !replace) {
+    if (!storageOK && !replace && !durable) {
       state = next;
       return false;
     }
@@ -1027,10 +1080,10 @@
       state = next;
       return true;
     } catch {
-      if (!replace) {
+      if (!replace && !durable) {
         state = next;
-        storageOK = false;
       }
+      storageOK = false;
       storageWarning("Browser storage could not save changes. Export a backup before closing Sanctuary.");
       return false;
     }
@@ -1040,6 +1093,18 @@
     const latest = storageOK ? readState() || state : state;
     change(latest);
     return save(latest);
+  }
+
+  function updateStored(change) {
+    const latest = readState();
+    if (!storageReadable) return false;
+    const next = structuredClone(latest || state);
+    if (change(next) === false) {
+      state = latest || state;
+      renderFocus();
+      return false;
+    }
+    return save(next, false, true);
   }
 
   // Synthesized opt-in tactile sound cues (zero external files)
@@ -1321,6 +1386,7 @@
       frame = 0;
       rake.active = false;
       rake.energy = 0;
+      garden.classList.remove("raking");
       shape = [...target];
       draw();
     }
@@ -1339,7 +1405,7 @@
     }
 
     garden.addEventListener("pointerdown", event => {
-      if (reducedMotion.matches) return;
+      if (reducedMotion.matches || (mode === "unload" && quietBreak)) return;
       const rect = garden.getBoundingClientRect();
       rake.active = true;
       rake.x = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
@@ -1367,11 +1433,17 @@
     draw();
 
     return (scene, variation = 0) => {
+      if (mode === "unload" && quietBreak && garden.dataset.scene === scene) return;
       const source = [...shape];
       target = [...params[scene]];
       target[1] += variation;
       garden.dataset.scene = scene;
       document.body.dataset.scene = scene;
+      if (mode === "unload" && quietBreak) {
+        rake.active = false;
+        rake.energy = 0;
+        garden.classList.remove("raking");
+      }
       if (reducedMotion.matches || document.hidden) { settle(); return; }
       cancelAnimationFrame(frame);
       const start = performance.now();
@@ -1393,6 +1465,7 @@
   function currentScene() {
     if (mode === "unwind") return $("reflection-saved").hidden ? "unwind" : "rest";
     if (mode === "decide") return decision?.confirmed ? "rest" : decision ? "chosen" : "decide";
+    if (quietBreak) return "rest";
     return $("focus-view").hidden ? "unload" : $("focus-view").querySelector(".progress") ? "focus" : "rest";
   }
 
@@ -1425,7 +1498,10 @@
     }
     reveal($(next));
     moveGarden(currentScene());
-    if (next === "unload") growTextarea($("dump"), 184);
+    if (next === "unload") {
+      growTextarea($("dump"), 184);
+      growTextarea($("hold-cue"), 44);
+    }
     if (next === "unwind") growReflections();
   }
 
@@ -1542,6 +1618,20 @@
     $("triage-button").textContent = busy ? "Finding your focus…" : "Clear My Head";
     $("local-button").hidden = !busy;
     $("shortcut-hint").hidden = busy;
+    syncBreakLink();
+  }
+
+  function syncBreakLink() {
+    $("break-open").hidden = Boolean(pending || $("dump").value);
+  }
+
+  function setQuietBreak(next) {
+    if (next && (pending || $("dump").value || state.active)) return;
+    quietBreak = next;
+    renderFocus();
+    if (next) focusHeading($("quiet-break-title"));
+    else if (!$("break-open").closest("[hidden]")) $("break-open").focus();
+    else focusHeading($("focus-view").querySelector("h1") || $("dump-label"));
   }
 
   function cancelTriage() {
@@ -1553,7 +1643,8 @@
   async function triage(event) {
     event.preventDefault();
     if (pending) return;
-    const input = $("dump").value.trim();
+    const originalNote = $("dump").value;
+    const input = originalNote.trim();
     if (!input) {
       $("dump").setCustomValidity("Write something to unload first.");
       $("dump").reportValidity();
@@ -1568,21 +1659,31 @@
     const result = remote ? await llm_router(input, key, controller.signal) : offlineTriage(input);
     if (pending !== controller) return;
     cancelTriage();
-    startFocus(result);
+    startFocus(result, originalNote);
   }
 
-  function startFocus(result) {
-    stopFocusTimer();
+  function startFocus(result, originalNote) {
     const session = {
       id: newId(), created: new Date().toISOString(), parked: result.parked_count,
       tasks: result.tasks.map(title => ({title, status: "open"}))
     };
-    update(data => {
+    if (originalNote !== undefined) session.originalNote = originalNote;
+    const saved = updateStored(data => {
+      if (data.active !== null) return false;
       data.sessions.push(session);
       data.active = session.id;
-      data.drafts.dump = "";
+      if (originalNote !== undefined) data.drafts.dump = "";
+      else data.dismissedCarryover = localDay();
     });
-    $("dump").value = "";
+    if (!saved) {
+      speak("Focus could not be saved. Your draft is still here.");
+      return;
+    }
+    stopFocusTimer();
+    if (originalNote !== undefined) {
+      unsavedDump = null;
+      $("dump").value = "";
+    }
     renderFocus(true);
   }
 
@@ -1617,7 +1718,6 @@
     focusBtn.type = "button";
     focusBtn.addEventListener("click", () => {
       sound.tap();
-      update(data => { data.dismissedCarryover = today; });
       const title = words(intent).slice(0, 10).join(" ").slice(0, 320).trim();
       startFocus({tasks: [title], parked_count: 0});
     });
@@ -1649,11 +1749,14 @@
       bar.classList.add("active");
       chip.classList.toggle("running", focusTimer.running);
       chip.lastChild.textContent = formatClock(focusTimer.remaining);
+      chip.setAttribute("aria-label", (focusTimer.running ? "Pause focus timer, " : "Clear focus timer, ") +
+        formatClock(focusTimer.remaining) + " remaining");
     } else {
       bar.style.transform = "scaleX(0)";
       bar.classList.remove("active");
       chip.classList.remove("running");
       chip.lastChild.textContent = "Timer";
+      chip.setAttribute("aria-label", "Start focus timer");
     }
   }
 
@@ -1665,12 +1768,14 @@
       focusTimer.remaining = timerPresets[0];
       focusTimer.taskKey = taskKey;
       focusTimer.running = true;
+      focusTimer.allowPresetCycle = true;
       focusTimer.interval = setInterval(tickFocusTimer, 1000);
       syncTimerUI();
       return;
     }
     const idx = timerPresets.indexOf(focusTimer.total);
-    if (idx >= 0 && idx < timerPresets.length - 1 && focusTimer.total - focusTimer.remaining < 4) {
+    if (focusTimer.running && focusTimer.allowPresetCycle && idx >= 0 && idx < timerPresets.length - 1 &&
+        focusTimer.total - focusTimer.remaining < 4) {
       // Quick tap within 4s cycles 25m -> 15m -> 10m
       focusTimer.total = timerPresets[idx + 1];
       focusTimer.remaining = focusTimer.total;
@@ -1701,13 +1806,169 @@
     }
   }
 
+  function renderHeldList() {
+    const list = $("held-list");
+    const held = state.sessions.filter(session => session.hold).reverse();
+    list.replaceChildren();
+    list.hidden = !held.length;
+    if (!held.length) return;
+    list.append(el("p", "context calm", "Held for later"));
+    for (const session of held) {
+      const task = session.tasks[session.hold.index];
+      list.append(button(task.title, "unload-link", () => {
+        if (!updateStored(data => {
+          if (data.active !== null || !data.sessions.find(item => item.id === session.id)?.hold) return false;
+          data.active = session.id;
+        })) return;
+        cancelTriage();
+        renderFocus(true);
+      }));
+    }
+  }
+
+  function holdPlace(id, index) {
+    if (completing || state.active !== id) return;
+    const taskKey = id + ":" + index;
+    const {total, remaining, running} = focusTimer;
+    const timer = focusTimer.taskKey === taskKey && total ? {total, remaining, running} : null;
+    if (!updateStored(data => {
+      const session = data.sessions.find(item => item.id === id);
+      if (data.active !== id || !session || session.hold || index !== session.tasks.findIndex(task => task.status === "open")) return false;
+      session.hold = {index, timer};
+    })) {
+      speak("Your place could not be held on this device.");
+      return;
+    }
+    stopFocusTimer();
+    renderFocus(true);
+  }
+
+  function saveCue(id, index, value) {
+    const taskKey = id + ":" + index;
+    unsavedCue = {taskKey, value};
+    if (!updateStored(data => {
+      const session = data.sessions.find(item => item.id === id);
+      if (data.active !== id || session?.hold?.index !== index) return false;
+      if (value) session.tasks[index].cue = value;
+      else delete session.tasks[index].cue;
+    })) return false;
+    unsavedCue = null;
+    return true;
+  }
+
+  function leaveHold(id, index, resume) {
+    const taskKey = id + ":" + index;
+    if (unsavedCue?.taskKey === taskKey && !saveCue(id, index, unsavedCue.value)) return;
+    let timer;
+    if (!updateStored(data => {
+      const session = data.sessions.find(item => item.id === id);
+      if (data.active !== id || session?.hold?.index !== index) return false;
+      if (resume) {
+        timer = session.hold.timer;
+        delete session.hold;
+      } else data.active = null;
+    })) return;
+    stopFocusTimer();
+    if (timer) {
+      focusTimer = {...timer, taskKey, interval: 0, allowPresetCycle: false};
+      if (focusTimer.running) focusTimer.interval = setInterval(tickFocusTimer, 1000);
+    }
+    renderFocus(resume);
+    if (!resume && mode === "unload") focusHeading($("dump-label"));
+  }
+
+  function renderHold(card, session, actions) {
+    const {index, timer} = session.hold;
+    const task = session.tasks[index];
+    const heading = el("h1", "", task.title);
+    const cue = el("label", "hold-cue", "Where to begin again (optional)");
+    const input = el("textarea");
+    input.id = "hold-cue";
+    input.rows = 1;
+    input.maxLength = cueLimit;
+    const pendingCue = unsavedCue?.taskKey === session.id + ":" + index ? unsavedCue : null;
+    input.value = pendingCue?.value ?? task.cue ?? "";
+    const error = el("span", "danger", "This line could not be saved on this device.");
+    error.id = "hold-cue-error";
+    error.setAttribute("role", "status");
+    error.hidden = !pendingCue;
+    input.setAttribute("aria-describedby", error.id);
+    input.addEventListener("keydown", event => {
+      if (event.key === "Enter" && !event.isComposing) event.preventDefault();
+    });
+    input.addEventListener("input", () => {
+      if (input.value.includes("\n")) input.value = input.value.replace(/\n+/gu, " ");
+      growTextarea(input, 44);
+      error.hidden = saveCue(session.id, index, input.value);
+    });
+    cue.append(input);
+    card.append(el("p", "context calm", "Place held" + (timer ? " · " + formatClock(timer.remaining) + " remaining" : "")), heading, cue, error);
+    actions.append(
+      button("Resume here", "primary", () => leaveHold(session.id, index, true)),
+      button("Leave it for today", "quiet", () => leaveHold(session.id, index, false))
+    );
+    return heading;
+  }
+
+  function appendOriginalNote(card, session, secondary) {
+    if (!session.originalNote) return;
+    const note = el("section", "original-note");
+    note.id = "original-note";
+    note.hidden = true;
+    const toggle = button("View original note", "unload-link", () => {
+      note.hidden = !note.hidden;
+      toggle.setAttribute("aria-expanded", String(!note.hidden));
+      toggle.textContent = note.hidden ? "View original note" : "Hide original note";
+      if (note.hidden) {
+        confirm.hidden = true;
+        forget.hidden = false;
+      }
+    });
+    toggle.setAttribute("aria-controls", note.id);
+    toggle.setAttribute("aria-expanded", "false");
+    const actions = el("div", "actions");
+    const confirm = el("div");
+    confirm.hidden = true;
+    const remove = button("Forget note", "quiet danger", () => {
+      if (!updateStored(data => {
+        const target = data.sessions.find(item => item.id === session.id);
+        if (!target || target.originalNote !== session.originalNote) return false;
+        delete target.originalNote;
+      })) return;
+      renderFocus(true);
+      speak("Original note removed.");
+    });
+    const cancel = button("Keep note", "quiet", () => {
+      confirm.hidden = true;
+      forget.hidden = false;
+      forget.focus();
+    });
+    const forget = button("Forget original note", "quiet danger", () => {
+      forget.hidden = true;
+      confirm.hidden = false;
+      cancel.focus();
+    });
+    actions.append(remove, cancel);
+    confirm.append(el("p", "receipt", "Remove the original wording from this device. Your tasks and progress will stay."), actions);
+    note.append(el("p", "original-note-text", session.originalNote), forget, confirm);
+    secondary.append(toggle);
+    card.append(note);
+  }
+
   function renderFocus(moveFocus = false) {
     const session = state.sessions.find(item => item.id === state.active);
     const view = $("focus-view");
-    view.hidden = !session;
-    $("unload-input").hidden = Boolean(session);
+    view.hidden = quietBreak || !session;
+    $("unload-input").hidden = quietBreak || Boolean(session);
+    $("quiet-break").hidden = !quietBreak;
+    syncBreakLink();
     renderCarryover();
+    renderHeldList();
     view.replaceChildren();
+    if (quietBreak) {
+      if (mode === "unload") moveGarden("rest");
+      return;
+    }
     if (!session) {
       stopFocusTimer();
       growTextarea($("dump"), 184);
@@ -1717,9 +1978,14 @@
     const index = session.tasks.findIndex(task => task.status === "open");
     const card = el("article", "surface focus");
     const actions = el("div", "actions controls");
+    const secondary = el("div", "unload-secondary");
     let heading;
 
-    if (index === -1) {
+    if (session.hold) {
+      stopFocusTimer();
+      actions.classList.add("hold-actions");
+      heading = renderHold(card, session, actions);
+    } else if (index === -1) {
       stopFocusTimer();
       const doneCount = session.tasks.filter(task => task.status === "done").length;
       const skipCount = session.tasks.filter(task => task.status === "skipped").length;
@@ -1729,7 +1995,7 @@
       const summaryParts = [];
       if (doneCount) summaryParts.push(doneCount + " cleared");
       if (skipCount) summaryParts.push(skipCount + " skipped");
-      if (session.parked > 0) summaryParts.push(session.parked + " safely parked");
+      if (session.parked > 0) summaryParts.push(parkedReceipt(session));
       if (summaryParts.length) card.append(el("p", "receipt", summaryParts.join(" · ")));
       actions.append(button("Start a Fresh Unload", "primary", newDump));
     } else {
@@ -1756,21 +2022,28 @@
         const input = el("input", "focus-edit-input");
         input.type = "text";
         input.maxLength = 320;
-        input.value = session.tasks[index].title;
+        input.value = heading.textContent;
         input.setAttribute("aria-label", "Edit task title");
-        const commit = () => {
+        const close = moveFocus => {
+          input.removeEventListener("blur", commit);
+          input.replaceWith(titleWrap);
+          if (moveFocus) editBtn.focus();
+        };
+        const commit = event => {
           const nextTitle = input.value.trim();
-          if (nextTitle && nextTitle !== session.tasks[index].title) {
-            update(data => {
-              const target = data.sessions.find(s => s.id === session.id)?.tasks[index];
-              if (target) target.title = nextTitle;
-            });
+          if (nextTitle && nextTitle !== heading.textContent) {
+            if (!updateStored(data => {
+              const target = data.sessions.find(item => item.id === session.id);
+              if (data.active !== session.id || target?.hold || target?.tasks[index]?.status !== "open") return false;
+              target.tasks[index].title = nextTitle;
+            })) return;
+            heading.textContent = nextTitle;
           }
-          renderFocus(true);
+          close(event.type === "keydown");
         };
         input.addEventListener("keydown", e => {
-          if (e.key === "Enter") { e.preventDefault(); commit(); }
-          if (e.key === "Escape") { e.preventDefault(); renderFocus(true); }
+          if (e.key === "Enter") { e.preventDefault(); commit(e); }
+          if (e.key === "Escape") { e.preventDefault(); close(true); }
         });
         input.addEventListener("blur", commit);
         titleWrap.replaceWith(input);
@@ -1784,22 +2057,32 @@
       session.tasks.forEach((task, number) => progress.append(el("span", number === index ? "current" : task.status)));
 
       card.append(meta, titleWrap, progress);
+      if (session.tasks[index].cue?.trim()) card.append(el("p", "receipt original-note-text", session.tasks[index].cue));
       if (session.parked > 0) {
-        card.append(el("p", "receipt", session.parked === 1 ? "1 other thought safely parked" : session.parked + " other thoughts safely parked"));
+        card.append(el("p", "receipt", parkedReceipt(session)));
       }
       actions.append(
         button("Complete", "primary", event => finishTask(session.id, index, "done", event.currentTarget), "check"),
         button("Skip", "quiet", () => finishTask(session.id, index, "skipped")),
         button("New Dump", "quiet", newDump)
       );
+      secondary.append(button("Hold my place", "unload-link", () => holdPlace(session.id, index)));
     }
 
-    card.append(actions);
+    card.append(actions, secondary);
+    appendOriginalNote(card, session, secondary);
+    secondary.hidden = !secondary.childElementCount;
     view.append(card);
+    growTextarea($("hold-cue"), 44);
     syncTimerUI();
     reveal(card);
-    if (mode === "unload") moveGarden(index < 0 ? "rest" : "focus", index > 0 ? index * .07 : 0);
+    if (mode === "unload") moveGarden(session.hold || index < 0 ? "rest" : "focus", index > 0 ? index * .07 : 0);
     if (moveFocus && mode === "unload" && !$("settings").open) focusHeading(heading);
+  }
+
+  function parkedReceipt(session) {
+    const count = session.parked + (session.parked === 1 ? " other thought" : " other thoughts");
+    return count + (session.originalNote ? " parked" : " counted · Original note unavailable");
   }
 
   function finishTask(id, index, status, trigger) {
@@ -1811,20 +2094,20 @@
     const advance = () => {
       if (animated && completing !== id) return;
       completing = "";
-      update(data => {
-        const task = data.sessions.find(session => session.id === id)?.tasks[index];
-        if (data.active === id && task?.status === "open") task.status = status;
-      });
+      if (!updateStored(data => {
+        const session = data.sessions.find(item => item.id === id);
+        if (data.active !== id || session?.hold || session?.tasks[index]?.status !== "open") return false;
+        session.tasks[index].status = status;
+      })) { renderFocus(true); return; }
       renderFocus(true);
       speak(status === "done" ? "Task cleared." : "Task skipped.", () => {
-        update(data => {
-          const task = data.sessions.find(session => session.id === id)?.tasks[index];
-          if (task) {
-            task.status = "open";
-            data.active = id;
-          }
-        });
-        renderFocus(true);
+        if (updateStored(data => {
+          const session = data.sessions.find(item => item.id === id);
+          const task = session?.tasks[index];
+          if (!task || session.hold || (data.active !== null && data.active !== id) || task.status !== status) return false;
+          task.status = "open";
+          data.active = id;
+        })) renderFocus(true);
       });
     };
     if (!animated) { advance(); return; }
@@ -1839,8 +2122,12 @@
 
   function newDump() {
     sound.tap();
+    const id = state.active;
+    if (!updateStored(data => {
+      if (data.active !== id || data.sessions.find(item => item.id === id)?.hold) return false;
+      data.active = null;
+    })) return;
     stopFocusTimer();
-    update(data => { data.active = null; });
     renderFocus();
     $("dump").focus();
   }
@@ -2102,7 +2389,7 @@
   function restoreView() {
     completing = "";
     $("dump").setCustomValidity("");
-    $("dump").value = state.drafts.dump;
+    $("dump").value = unsavedDump ?? state.drafts.dump;
     prompts.forEach((_, index) => {
       const field = $("reflection-" + index);
       field.setCustomValidity("");
@@ -2126,6 +2413,12 @@
   function exportBackup() {
     let backup = state;
     if (storageOK) backup = readState() || state;
+    if (unsavedDump !== null || unsavedCue) {
+      backup = structuredClone(backup);
+      if (unsavedDump !== null) backup.drafts.dump = unsavedDump;
+      const session = backup.sessions.find(item => item.hold && item.id + ":" + item.hold.index === unsavedCue?.taskKey);
+      if (session) session.tasks[session.hold.index].cue = unsavedCue.value;
+    }
     const now = new Date().toISOString();
     const file = new Blob([JSON.stringify({app: "Sanctuary", exportedAt: now, data: backup}, null, 2)], {type: "application/json"});
     const url = URL.createObjectURL(file);
@@ -2163,6 +2456,9 @@
     if (!data) return;
     if (!save(data, true)) { speak("Import could not be saved. Your current data is still here."); return; }
     cancelTriage();
+    stopFocusTimer();
+    unsavedDump = unsavedCue = null;
+    quietBreak = false;
     decision = null;
     restoreView();
     speak("Backup restored.");
@@ -2177,6 +2473,9 @@
     resetInlineConfirm(btn, "Reset All Data");
     if (!save(fresh(), true)) { speak("Reset could not be saved. Your current data is still here."); return; }
     cancelTriage();
+    stopFocusTimer();
+    unsavedDump = unsavedCue = null;
+    quietBreak = false;
     decision = null;
     restoreView();
     try {
@@ -2195,13 +2494,19 @@
   $("dump-form").addEventListener("submit", triage);
   $("dump").addEventListener("input", () => {
     $("dump").setCustomValidity("");
-    update(data => { data.drafts.dump = $("dump").value; });
+    const draft = $("dump").value;
+    unsavedDump = updateStored(data => { data.drafts.dump = draft; }) ? null : draft;
+    syncBreakLink();
     growTextarea($("dump"), 184);
   });
   $("local-button").addEventListener("click", () => {
+    if (!pending) return;
+    const originalNote = $("dump").value;
     cancelTriage();
-    startFocus(offlineTriage($("dump").value.trim()));
+    startFocus(offlineTriage(originalNote.trim()), originalNote);
   });
+  $("break-open").addEventListener("click", () => setQuietBreak(true));
+  $("break-close").addEventListener("click", () => setQuietBreak(false));
   $("settings-open").addEventListener("click", openSettings);
   $("connect-router").addEventListener("click", connectRouter);
   addEventListener("pageshow", event => { if (event.persisted) $("connect-router").disabled = false; });
@@ -2270,13 +2575,15 @@
 
   addEventListener("resize", () => {
     growTextarea($("dump"), 184);
+    growTextarea($("hold-cue"), 44);
     growReflections();
   });
   addEventListener("storage", event => {
     if (event.key === apiKey || event.key === null) { keyRevision++; showConnection(); }
     if (event.key !== storageKey && event.key !== null) return;
     const latest = readState();
-    if (!storageOK) return;
+    if (!storageReadable) return;
+    storageOK = true;
     cancelTriage();
     state = latest || fresh();
     decision = null;
